@@ -3,7 +3,7 @@ import * as evmObjects from '@subsquid/evm-objects';
 import { DataSourceBuilder, FieldSelection } from '@subsquid/evm-stream';
 import type { Logger } from '@subsquid/logger';
 import { RpcClient } from '@subsquid/rpc-client';
-import { PORTAL_HTTP_RETRY } from './rpc';
+import { createPortalSource } from './dataSource';
 import { Store } from '@subsquid/typeorm-store';
 
 import * as AccountantAbi from '../abi/AccountantWithRateProviders';
@@ -37,18 +37,6 @@ const fields = {
   },
 } satisfies FieldSelection;
 
-const DEFAULT_PORTAL_MAX_BYTES = 50 * 1024 * 1024;
-const DEFAULT_PORTAL_MAX_IDLE_TIME_MS = 2_000;
-const DEFAULT_PORTAL_MAX_WAIT_TIME_MS = 10_000;
-
-function getPositiveIntegerEnv(name: string, fallback: number): number {
-  const value = process.env[name];
-  if (value == null) return fallback;
-
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
-
 function padAddress(address: string) {
   return '0x' + address.slice(2).toLowerCase().padStart(64, '0');
 }
@@ -61,13 +49,7 @@ export function generatePortalDataSet(configurator: Configurator) {
   const { startBlock, Port } = configurator.configFile;
 
   const dataSet = new DataSourceBuilder()
-    .setPortal({
-      url: configurator.portalUrl,
-      maxBytes: getPositiveIntegerEnv('SQD_PORTAL_MAX_BYTES', DEFAULT_PORTAL_MAX_BYTES),
-      maxIdleTime: getPositiveIntegerEnv('SQD_PORTAL_MAX_IDLE_TIME_MS', DEFAULT_PORTAL_MAX_IDLE_TIME_MS),
-      maxWaitTime: getPositiveIntegerEnv('SQD_PORTAL_MAX_WAIT_TIME_MS', DEFAULT_PORTAL_MAX_WAIT_TIME_MS),
-      http: PORTAL_HTTP_RETRY,
-    })
+    .setPortal(createPortalSource(configurator))
     .setFields(fields)
     .setBlockRange({ from: startBlock });
 

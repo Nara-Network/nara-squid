@@ -56,3 +56,27 @@ npx sqd deploy . -o holdex -n nara-squid -s <slot> --allow-manifest-override --n
 
 Replace `<slot>` with the target deployment slot.
 
+
+## Data source: SQD Portal or JSON-RPC
+
+The processors read blocks from the SQD Portal. If the Portal is down, switch a processor to
+an ordinary Ethereum JSON-RPC node; handlers and the database stay the same, and the processor
+resumes from its last block.
+
+| Env | Effect |
+|-----|--------|
+| `SQD_DATA_SOURCE=rpc` | Read blocks from JSON-RPC instead of the Portal (default `portal`). |
+| `SQD_DATA_SOURCE_<NETWORK>` | Same, for one network only (`ETHEREUM`, `ETHEREUM_SEPOLIA`); overrides `SQD_DATA_SOURCE`. |
+| `SQD_PORTAL_URL_<NETWORK>` | Use another Portal dataset URL. |
+| `SQD_RPC_LOGS_RANGE` | Blocks per `eth_getLogs` below the finalized head (default 1000, halved when the node refuses). |
+| `SQD_RPC_POLL_INTERVAL_MS` | Head poll interval at the chain tip (default 3000). |
+
+In RPC mode the node is the one the handlers use: `RPC_URL_<NETWORK>` if set, else the SQD
+Cloud RPC addon (`RPC_ETH_HTTP`, `RPC_ETH_SEPOLIA_HTTP`). Finalized blocks are read with ranged
+`eth_getLogs`; newer blocks one at a time by block hash, checked to link by parent hash, with
+reorgs handed to the processor as forks. The finalized head comes from the `finalized` block
+tag (head minus `SQD_RPC_FINALITY_CONFIRMATION`, default 75, if the node lacks it). The node must
+serve `eth_getLogs` for every block since the processor stopped: keyless public nodes that
+only keep recent state (publicnode: "Archive requests require a personal token") will not do.
+
+Switch back by removing `SQD_DATA_SOURCE`; the Portal resumes from the same block.
