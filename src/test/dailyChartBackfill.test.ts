@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { BigDecimal } from '@subsquid/big-decimal';
 import { mapWithConcurrency } from '../helpers/concurrency';
-import { NaraApyChartPoint, NaraSupplyChartPoint, NaraTvlChartPoint, Network } from '../model';
+import { NaraApyChartPoint, NaraSupplyChartPoint, Network } from '../model';
 import {
   DailyBackfillChain,
   DailyChartDay,
@@ -62,17 +62,13 @@ function point(id: string, day: number, block: number, assets: bigint | null = a
   });
 }
 
-// APY and TVL values are what was read at the block, so a point's block stands for its values.
+// APY values are what was read at the block, so a point's block stands for its values.
 function apyPoint(day: number, block: number): NaraApyChartPoint {
   return new NaraApyChartPoint({ id: `apy-${day}`, network: Network.ETHEREUM, timestamp: BigInt(dayEnd(day)), block: BigInt(block) });
 }
 
-function tvlPoint(day: number, block: number): NaraTvlChartPoint {
-  return new NaraTvlChartPoint({ id: `tvl-${day}`, network: Network.ETHEREUM, chain: 'ethereum', timestamp: BigInt(dayEnd(day)), block: BigInt(block) });
-}
-
 function supplyOnly(points: NaraSupplyChartPoint[]): DailyChartDay[] {
-  return groupDailyChartPoints({ supply: points, apy: [], tvl: [] });
+  return groupDailyChartPoints({ supply: points, apy: [] });
 }
 
 type CallLog = { timestamps: number; searches: number; supplyReads: number; assetsReads: number; recaptures: [number, number][] };
@@ -112,10 +108,8 @@ function fakeChain(head = HEAD_BLOCK, options: { supplyMissing?: boolean } = {})
       if (day.supply) {
         Object.assign(day.supply, point(day.supply.id, 0, block), { timestamp: day.supply.timestamp });
       }
-      for (const written of [day.apy, ...day.tvl]) {
-        if (written) {
-          written.block = BigInt(block);
-        }
+      if (day.apy) {
+        day.apy.block = BigInt(block);
       }
       return true;
     },
@@ -207,16 +201,15 @@ describe('groupDailyChartPoints', () => {
   it('puts each point under its day, days in ascending order', () => {
     const days = groupDailyChartPoints({
       supply: [point('supply-3', 3, 200), point('supply-1', 1, 150)],
-      apy: [apyPoint(1, 151)],
-      tvl: [tvlPoint(3, 201), tvlPoint(2, 180)],
+      apy: [apyPoint(2, 180), apyPoint(1, 151)],
     });
 
     assert.deepEqual(
-      days.map((day) => [day.dayEnd, day.supply?.id ?? null, day.apy?.id ?? null, day.tvl.map((p) => p.id)]),
+      days.map((day) => [day.dayEnd, day.supply?.id ?? null, day.apy?.id ?? null]),
       [
-        [dayEnd(1), 'supply-1', 'apy-1', []],
-        [dayEnd(2), null, null, ['tvl-2']],
-        [dayEnd(3), 'supply-3', null, ['tvl-3']],
+        [dayEnd(1), 'supply-1', 'apy-1'],
+        [dayEnd(2), null, 'apy-2'],
+        [dayEnd(3), 'supply-3', null],
       ]
     );
   });
@@ -353,10 +346,10 @@ describe('finalizeDailyChartPoints', () => {
     assert.equal(early.naraUsdPlusTotalAssets, null);
   });
 
-  it('recaptures a day whose APY or TVL point predates the day end, at its final supply block, with no search', async () => {
+  it('recaptures a day whose APY point predates the day end, at its final supply block, with no search', async () => {
     const last = lastBlockAtOrBefore(dayEnd(3));
     const supply = point('supply-3', 3, last);
-    const days = groupDailyChartPoints({ supply: [supply], apy: [apyPoint(3, last - 3)], tvl: [tvlPoint(3, last - 3)] });
+    const days = groupDailyChartPoints({ supply: [supply], apy: [apyPoint(3, last - 3)] });
     const { chain, calls } = fakeChain();
     const finalDays = new Set<number>();
 
@@ -368,13 +361,13 @@ describe('finalizeDailyChartPoints', () => {
     assert.deepEqual(calls.recaptures, [[dayEnd(3), last]]);
     assert.equal(calls.searches, 0);
     assert.equal(stats.checked, 2, 'two distinct stored blocks');
-    assert.deepEqual([days[0].supply?.block, days[0].apy?.block, days[0].tvl[0].block], [BigInt(last), BigInt(last), BigInt(last)]);
+    assert.deepEqual([days[0].supply?.block, days[0].apy?.block], [BigInt(last), BigInt(last)]);
     assert.equal(finalDays.has(dayEnd(3)), true);
   });
 
   it('searches for the last block when none of the day\'s points is on it', async () => {
     const last = lastBlockAtOrBefore(dayEnd(3));
-    const days = groupDailyChartPoints({ supply: [], apy: [apyPoint(3, last - 3)], tvl: [tvlPoint(3, last - 1)] });
+    const days = groupDailyChartPoints({ supply: [point('supply-3', 3, last - 1)], apy: [apyPoint(3, last - 3)] });
     const { chain, calls } = fakeChain();
 
     await finalizeDailyChartPoints({
@@ -387,7 +380,7 @@ describe('finalizeDailyChartPoints', () => {
 
   it('leaves a day whose points all sit on its last block alone, and remembers it', async () => {
     const last = lastBlockAtOrBefore(dayEnd(3));
-    const days = groupDailyChartPoints({ supply: [point('supply-3', 3, last)], apy: [apyPoint(3, last)], tvl: [tvlPoint(3, last)] });
+    const days = groupDailyChartPoints({ supply: [point('supply-3', 3, last)], apy: [apyPoint(3, last)] });
     const { chain, calls } = fakeChain();
     const finalDays = new Set<number>();
 
@@ -401,11 +394,10 @@ describe('finalizeDailyChartPoints', () => {
     assert.equal(finalDays.has(dayEnd(3)), true);
   });
 
-  it('leaves the open day\'s APY and TVL points to the head refresh', async () => {
+  it('leaves the open day\'s APY point to the head refresh', async () => {
     const days = groupDailyChartPoints({
       supply: [point(`open-${OPEN_DAY}`, OPEN_DAY, HEAD_BLOCK - 5)],
       apy: [apyPoint(OPEN_DAY, HEAD_BLOCK - 5)],
-      tvl: [tvlPoint(OPEN_DAY, HEAD_BLOCK - 5)],
     });
     const { chain, calls } = fakeChain();
 
@@ -415,7 +407,7 @@ describe('finalizeDailyChartPoints', () => {
 
     assert.deepEqual(supplyUpdated.map((p) => [p.id, p.block]), [[`open-${OPEN_DAY}`, BigInt(HEAD_BLOCK)]]);
     assert.deepEqual(recapturedDays, []);
-    assert.deepEqual([days[0].apy?.block, days[0].tvl[0].block], [BigInt(HEAD_BLOCK - 5), BigInt(HEAD_BLOCK - 5)]);
+    assert.equal(days[0].apy?.block, BigInt(HEAD_BLOCK - 5));
     assert.equal(calls.recaptures.length, 0);
   });
 });

@@ -27,7 +27,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_DAILY_BACKFILL_AT = new Map<string, number>();
 const LAST_LATEST_SUPPLY_REFRESH_AT = new Map<string, number>();
 const LAST_APY_BACKFILL_AT = new Map<string, number>();
-// Per network: day ends whose supply, APY and TVL points this process has proven final.
+// Per network: day ends whose supply and APY points this process has proven final.
 const FINAL_DAY_ENDS = new Map<string, Set<number>>();
 const NEXT_DAILY_SNAPSHOT_TIMESTAMP_BY_NETWORK = new Map<string, DailySnapshotCursor>();
 
@@ -732,7 +732,6 @@ export type DailyChartDay = {
   dayEnd: number;
   supply: NaraSupplyChartPoint | null;
   apy: NaraApyChartPoint | null;
-  tvl: NaraTvlChartPoint[];
 };
 
 /** Chain reads and writes the daily chart backfill needs; the processor wires them to RPC. */
@@ -781,14 +780,13 @@ export function isLastBlockAtOrBefore(params: {
 export function groupDailyChartPoints(params: {
   supply: Iterable<NaraSupplyChartPoint>;
   apy: Iterable<NaraApyChartPoint>;
-  tvl: Iterable<NaraTvlChartPoint>;
 }): DailyChartDay[] {
   const days = new Map<number, DailyChartDay>();
   const dayFor = (timestamp: bigint): DailyChartDay => {
     const dayEnd = Number(timestamp);
     let day = days.get(dayEnd);
     if (!day) {
-      day = { dayEnd, supply: null, apy: null, tvl: [] };
+      day = { dayEnd, supply: null, apy: null };
       days.set(dayEnd, day);
     }
     return day;
@@ -798,9 +796,6 @@ export function groupDailyChartPoints(params: {
   }
   for (const point of params.apy) {
     dayFor(point.timestamp).apy = point;
-  }
-  for (const point of params.tvl) {
-    dayFor(point.timestamp).tvl.push(point);
   }
   return [...days.values()].sort((left, right) => left.dayEnd - right.dayEnd);
 }
@@ -813,14 +808,11 @@ function storedBlocks(day: DailyChartDay): number[] {
   if (day.apy) {
     blocks.add(Number(day.apy.block));
   }
-  for (const point of day.tvl) {
-    blocks.add(Number(point.block));
-  }
   return [...blocks];
 }
 
 /**
- * Brings every closed day's supply, APY and TVL points to the day's last block, touching only
+ * Brings every closed day's supply and APY points to the day's last block, touching only
  * days that can differ from it.
  *
  * Values at a fixed past block never change, so a day whose stored blocks are all its last
@@ -843,7 +835,7 @@ export async function finalizeDailyChartPoints(params: {
   const { days, head, startBlock, hasYieldMetrics, finalDays, chain, concurrency } = params;
   const stats: DailyBackfillStats = {
     days: days.length,
-    points: days.reduce((total, day) => total + (day.supply ? 1 : 0) + (day.apy ? 1 : 0) + day.tvl.length, 0),
+    points: days.reduce((total, day) => total + (day.supply ? 1 : 0) + (day.apy ? 1 : 0), 0),
     checked: 0,
     searched: 0,
     recaptured: 0,
@@ -883,7 +875,7 @@ export async function finalizeDailyChartPoints(params: {
     const { dayEnd, supply } = day;
 
     // Day not over: every block up to the head is at or before dayEnd, so the search returns the head.
-    // Its APY and TVL points belong to the head refresh.
+    // Its APY point belongs to the head refresh.
     if (dayEnd >= head.timestamp) {
       if (supply) {
         await rereadSupply(supply, head.height);
@@ -943,27 +935,18 @@ function mergeById<T extends { id: string; network: Network }>(
   return [...byId.values()];
 }
 
+// TVL chart points are left out: no client reads them (nara-dapp queries only supply and APY).
 async function backfillNaraDailyChartPoints(params: {
   ctx: ProcessorContext;
   config: Config;
-  portVaults: Map<string, PortVault>;
   naraSupplyChartPoints: Map<string, NaraSupplyChartPoint>;
-  naraTvlChartPoints: Map<string, NaraTvlChartPoint>;
   naraApyChartPoints: Map<string, NaraApyChartPoint>;
 }): Promise<{
   naraSupplyChartPoints: Map<string, NaraSupplyChartPoint>;
-  naraTvlChartPoints: Map<string, NaraTvlChartPoint>;
   naraApyChartPoints: Map<string, NaraApyChartPoint>;
 }> {
-  const {
-    ctx,
-    config,
-    portVaults,
-    naraSupplyChartPoints,
-    naraTvlChartPoints,
-    naraApyChartPoints,
-  } = params;
-  const result = { naraSupplyChartPoints, naraTvlChartPoints, naraApyChartPoints };
+  const { ctx, config, naraSupplyChartPoints, naraApyChartPoints } = params;
+  const result = { naraSupplyChartPoints, naraApyChartPoints };
 
   const headHeader = ctx.blocks[ctx.blocks.length - 1].header;
   if (!shouldBackfillNaraDailyChartPoints(ctx, headHeader.timestamp)) {
@@ -972,16 +955,14 @@ async function backfillNaraDailyChartPoints(params: {
 
   const startedAt = Date.now();
   const network = ctx.syncedNetwork;
-  const [storedSupply, storedApy, storedTvl] = await Promise.all([
+  const [storedSupply, storedApy] = await Promise.all([
     ctx.store.find(NaraSupplyChartPoint, { where: { network } }),
     ctx.store.find(NaraApyChartPoint, { where: { network } }),
-    ctx.store.find(NaraTvlChartPoint, { where: { network } }),
   ]);
   // Points captured earlier in this batch are not stored yet; they replace their stored rows.
   const days = groupDailyChartPoints({
     supply: mergeById(storedSupply, naraSupplyChartPoints, network),
     apy: mergeById(storedApy, naraApyChartPoints, network),
-    tvl: mergeById(storedTvl, naraTvlChartPoints, network),
   });
 
   let finalDays = FINAL_DAY_ENDS.get(network);
@@ -1024,16 +1005,15 @@ async function backfillNaraDailyChartPoints(params: {
           blockHeight: block,
           blockTimestamp: await timestampOf(block),
           dayEndBlock: block,
-          // TVL points are rewritten where the day has them; none are created here.
-          portVaults: day.tvl.length > 0 ? portVaults : new Map<string, PortVault>(),
+          // No vaults, so no TVL point is written.
+          portVaults: new Map<string, PortVault>(),
           naraSupplyChartPoints,
-          naraTvlChartPoints,
+          naraTvlChartPoints: new Map<string, NaraTvlChartPoint>(),
           naraApyChartPoints,
         });
         const written = [
           ...(day.supply ? [naraSupplyChartPoints.get(day.supply.id)] : []),
           ...(day.apy ? [naraApyChartPoints.get(day.apy.id)] : []),
-          ...day.tvl.map((point) => naraTvlChartPoints.get(point.id)),
         ];
         return written.every((point) => point != null && Number(point.block) === block);
       },

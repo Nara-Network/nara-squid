@@ -1,15 +1,13 @@
-import { BigDecimal } from '@subsquid/big-decimal';
 import { FindOperator } from 'typeorm';
-import * as AccountantAbi from '../../abi/AccountantWithRateProviders';
 import * as NaraUSDPlusAbi from '../../abi/NaraUSDPlus';
 import { ProcessorContext } from '../../common/dataSet';
 import { Config } from '../../common/types';
-import { Network, PortVault, Token } from '../../model';
+import { Network, Token } from '../../model';
 
 // A chain with one block every 12 s from START_BLOCK at T0, and a store kept in memory.
 // Every eth_call returns the block number it was made at, times 10^18, so a stored value names its
 // block, except NaraUSD+'s reward reads, which give an APR between 0 and 25% that changes from
-// block to block, and the vault's rate, 1 + height/10^6, so its TVL changes too.
+// block to block.
 export const START_BLOCK = 1000;
 export const T0 = Date.UTC(2026, 10, 29);
 export const blockTimestamp = (height: number): number => T0 + (height - START_BLOCK) * 12_000;
@@ -18,24 +16,7 @@ export const blockAt = (timestamp: number): number => START_BLOCK + Math.floor((
 export const dayEnd = (year: number, month: number, day: number): number =>
   Date.UTC(year, month, day, 23, 59, 59, 999);
 
-export const VAULT_ADDRESS = '0x00000000000000000000000000000000000000a1';
-const BASE_TOKEN_ADDRESS = '0x00000000000000000000000000000000000000b1';
-
-export const config: Config = {
-  startBlock: START_BLOCK,
-  Port: {
-    Vaults: [{
-      block: START_BLOCK,
-      address: VAULT_ADDRESS,
-      Teller: '0x00000000000000000000000000000000000000c1',
-      Accountant: '0x00000000000000000000000000000000000000d1',
-      AtomicQueue: '0x00000000000000000000000000000000000000e1',
-      AtomicSolver: '0x00000000000000000000000000000000000000f1',
-      RolesAuthority: '0x0000000000000000000000000000000000000101',
-      Manager: '0x0000000000000000000000000000000000000111',
-    }],
-  },
-};
+export const config: Config = { startBlock: START_BLOCK };
 
 type Row = { id: string };
 
@@ -116,21 +97,7 @@ export function seedTokens(store: FakeStore, network: Network): void {
   store.upsert([
     new Token({ id: 'nara-usd', network, symbol: 'NaraUSD', address: '0x' + '1'.repeat(40), decimals: 18n }),
     new Token({ id: 'nara-usd-plus', network, symbol: 'NaraUSD+', address: '0x' + '2'.repeat(40), decimals: 18n }),
-    new Token({ id: 'usdc', network, symbol: 'USDC', address: BASE_TOKEN_ADDRESS, decimals: 6n, price: BigDecimal('1') }),
   ]);
-}
-
-export function vaults(network: Network): Map<string, PortVault> {
-  const baseToken = new Token({ id: 'usdc', network, symbol: 'USDC', address: BASE_TOKEN_ADDRESS, decimals: 6n, price: BigDecimal('1') });
-  const vault = new PortVault({
-    id: `${VAULT_ADDRESS}-${network}`,
-    network,
-    address: VAULT_ADDRESS,
-    accountant: '0x00000000000000000000000000000000000000d1',
-    baseToken,
-    decimals: 6,
-  });
-  return new Map([[VAULT_ADDRESS, vault]]);
 }
 
 const VESTING_PERIOD_SECONDS = 8 * 60 * 60;
@@ -144,8 +111,6 @@ function callResult(selector: string, height: number): bigint {
       return BigInt(blockTimestamp(height) / 1000 - 3600);
     case NaraUSDPlusAbi.functions.vestingPeriod.selector:
       return BigInt(VESTING_PERIOD_SECONDS);
-    case AccountantAbi.functions.getRate.selector:
-      return 10n ** 18n + BigInt(height) * 10n ** 12n;
     default:
       return BigInt(height) * 10n ** 18n;
   }

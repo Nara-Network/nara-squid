@@ -558,14 +558,11 @@ export async function parseContext(
 
   ; ({
     naraSupplyChartPoints,
-    naraTvlChartPoints,
     naraApyChartPoints,
   } = await transparencyService.backfillNaraDailyChartPoints({
     ctx,
     config,
-    portVaults,
     naraSupplyChartPoints,
-    naraTvlChartPoints,
     naraApyChartPoints,
   }))
 
