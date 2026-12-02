@@ -67,6 +67,11 @@ function shouldBackfillNaraSupplyChartPoints(
   ctx: ProcessorContext,
   blockTimestamp: number
 ): boolean {
+  // NARA_SKIP_CHART_BACKFILL=true skips the full recompute of every daily point that runs on
+  // the first head batch after a restart (about 10k sequential RPC calls). Points already exist.
+  if (process.env.NARA_SKIP_CHART_BACKFILL === 'true') {
+    return false;
+  }
   if (!ctx.isHead || ctx.blocks.length !== 1) {
     return false;
   }
@@ -763,6 +768,11 @@ async function backfillNaraSupplyChartPoints(params: {
 }
 
 function shouldBackfillNaraApyChartPoints(ctx: ProcessorContext): boolean {
+  // NARA_SKIP_CHART_BACKFILL=true skips the full recompute of every daily point that runs on
+  // the first head batch after a restart (about 10k sequential RPC calls). Points already exist.
+  if (process.env.NARA_SKIP_CHART_BACKFILL === 'true') {
+    return false;
+  }
   if (!ctx.isHead || ctx.blocks.length !== 1) {
     return false;
   }

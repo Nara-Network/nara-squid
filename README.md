@@ -70,6 +70,7 @@ resumes from its last block.
 | `SQD_PORTAL_URL_<NETWORK>` | Use another Portal dataset URL. |
 | `SQD_RPC_LOGS_RANGE` | Blocks per `eth_getLogs` below the finalized head (default 1000, halved when the node refuses). |
 | `SQD_RPC_POLL_INTERVAL_MS` | Head poll interval at the chain tip (default 3000). |
+| `NARA_SKIP_CHART_BACKFILL=true` | Skip the recompute of every daily supply/APY chart point that runs on the first head batch after each restart (about 20 sequential RPC calls per point, 200+ points per network). Existing points stay as they are. |
 
 In RPC mode the node is the one the handlers use: `RPC_URL_<NETWORK>` if set, else the SQD
 Cloud RPC addon (`RPC_ETH_HTTP`, `RPC_ETH_SEPOLIA_HTTP`). Finalized blocks are read with ranged
