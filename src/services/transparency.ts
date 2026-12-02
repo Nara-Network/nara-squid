@@ -15,20 +15,20 @@ import { portService } from './port';
 import { Between, MoreThanOrEqual } from 'typeorm';
 
 const LATEST_APY_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
-const SUPPLY_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
-// Points checked or recomputed at once by the supply backfill. Each check is two header
-// reads; the RPC client rate-limits and batches the calls underneath.
-const SUPPLY_BACKFILL_CONCURRENCY = 8;
+const DAILY_BACKFILL_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// Days checked or recaptured at once by the daily chart backfill. Each check is two header
+// reads per distinct stored block; the RPC client rate-limits and batches the calls underneath.
+const DAILY_BACKFILL_CONCURRENCY = 8;
 
 // APR statistics are daily snapshots of the NaraUSD+ vesting distribution.
 // `apr` is the point-in-time vesting run-rate APR, while `apy7d/14d/30d` are
 // rolling averages of those daily APR snapshots.
 const DAY_MS = 24 * 60 * 60 * 1000;
-const LAST_SUPPLY_BACKFILL_AT = new Map<string, number>();
+const LAST_DAILY_BACKFILL_AT = new Map<string, number>();
 const LAST_LATEST_SUPPLY_REFRESH_AT = new Map<string, number>();
 const LAST_APY_BACKFILL_AT = new Map<string, number>();
-// Per network: ids of closed-day supply points whose block this process has proven final.
-const FINAL_SUPPLY_POINT_IDS = new Map<string, Set<string>>();
+// Per network: day ends whose supply, APY and TVL points this process has proven final.
+const FINAL_DAY_ENDS = new Map<string, Set<number>>();
 const NEXT_DAILY_SNAPSHOT_TIMESTAMP_BY_NETWORK = new Map<string, DailySnapshotCursor>();
 
 type BlockAtTimestamp = {
@@ -70,11 +70,11 @@ function shouldCaptureDailySnapshot(currentTimestamp: number, nextTimestamp?: nu
   return getDayEndTimestamp(currentTimestamp) !== getDayEndTimestamp(nextTimestamp);
 }
 
-function shouldBackfillNaraSupplyChartPoints(
+function shouldBackfillNaraDailyChartPoints(
   ctx: ProcessorContext,
   blockTimestamp: number
 ): boolean {
-  // Kill switch: NARA_SKIP_CHART_BACKFILL=true skips the supply and APY chart backfills.
+  // Kill switch: NARA_SKIP_CHART_BACKFILL=true skips the daily and legacy APY chart backfills.
   if (process.env.NARA_SKIP_CHART_BACKFILL === 'true') {
     return false;
   }
@@ -82,12 +82,12 @@ function shouldBackfillNaraSupplyChartPoints(
     return false;
   }
 
-  const lastBackfillAt = LAST_SUPPLY_BACKFILL_AT.get(ctx.syncedNetwork) ?? 0;
+  const lastBackfillAt = LAST_DAILY_BACKFILL_AT.get(ctx.syncedNetwork) ?? 0;
   if (lastBackfillAt === 0) {
     return true;
   }
 
-  return (blockTimestamp - lastBackfillAt) >= SUPPLY_BACKFILL_INTERVAL_MS;
+  return (blockTimestamp - lastBackfillAt) >= DAILY_BACKFILL_INTERVAL_MS;
 }
 
 async function getBlockAtOrBeforeTimestamp(
@@ -292,10 +292,12 @@ async function getNextMissingDailySnapshotTimestamp(params: {
 async function recalculateRollingVestingAprAveragesFromTimestamp(params: {
   ctx: ProcessorContext;
   startTimestamp: number;
+  /** Last point to recalculate; defaults to the 30-day window that starts at startTimestamp. */
+  endTimestamp?: number;
   naraApyChartPoints: Map<string, NaraApyChartPoint>;
 }): Promise<Map<string, NaraApyChartPoint>> {
   const { ctx, startTimestamp, naraApyChartPoints } = params;
-  const latestAffectedTimestamp = startTimestamp + ((30 - 1) * DAY_MS);
+  const latestAffectedTimestamp = params.endTimestamp ?? startTimestamp + ((30 - 1) * DAY_MS);
   const dbPoints = await ctx.store.find(NaraApyChartPoint, {
     where: {
       network: ctx.syncedNetwork,
@@ -532,6 +534,8 @@ async function captureDailySnapshotsForBlock(params: {
   config: Config;
   blockHeight: number;
   blockTimestamp: number;
+  /** The last block at or before the snapshot's day end, when the caller already proved it. */
+  dayEndBlock?: number;
   portVaults: Map<string, PortVault>;
   naraSupplyChartPoints: Map<string, NaraSupplyChartPoint>;
   naraTvlChartPoints: Map<string, NaraTvlChartPoint>;
@@ -546,6 +550,7 @@ async function captureDailySnapshotsForBlock(params: {
     config,
     blockHeight,
     blockTimestamp,
+    dayEndBlock,
     portVaults,
     naraSupplyChartPoints,
     naraTvlChartPoints,
@@ -553,11 +558,9 @@ async function captureDailySnapshotsForBlock(params: {
   } = params;
 
   const snapshotTimestamp = getDayEndTimestamp(blockTimestamp);
-  const supplySnapshotBlock = await getBlockAtOrBeforeTimestamp(
-    ctx,
-    config.startBlock,
-    snapshotTimestamp
-  );
+  const supplySnapshotBlock = dayEndBlock != null
+    ? { height: dayEndBlock }
+    : await getBlockAtOrBeforeTimestamp(ctx, config.startBlock, snapshotTimestamp);
 
   const [naraUsdSupply, naraUsdPlusAssets] = await Promise.all([
     naraService.getNaraUsdTotalSupplyAtBlock(
@@ -724,30 +727,40 @@ type SupplyReading = { rawSupply: bigint; formattedSupply: BigDecimal };
 type AssetsReading = { rawAssets: bigint; formattedAssets: BigDecimal };
 type ChainHead = { height: number; timestamp: number };
 
-/** Chain reads the supply backfill needs; the processor wires them to RPC. */
-export type SupplyBackfillChain = {
+/** One UTC day's stored chart points; `dayEnd` is the day's 23:59:59.999 timestamp. */
+export type DailyChartDay = {
+  dayEnd: number;
+  supply: NaraSupplyChartPoint | null;
+  apy: NaraApyChartPoint | null;
+  tvl: NaraTvlChartPoint[];
+};
+
+/** Chain reads and writes the daily chart backfill needs; the processor wires them to RPC. */
+export type DailyBackfillChain = {
   getBlockTimestamp(height: number): Promise<number>;
   /** Same as getBlockAtOrBeforeTimestamp: the last block in [startBlock, head] at or before `timestamp`. */
   findBlockAtOrBefore(timestamp: number): Promise<number>;
   readSupply(height: number): Promise<SupplyReading | null>;
   readAssets(height: number): Promise<AssetsReading | null>;
+  /**
+   * Rewrites the day's points as the daily snapshot captures them at `block`, the day's last
+   * block. Resolves false when a point the day had could not be written again.
+   */
+  recaptureDay(day: DailyChartDay, block: number): Promise<boolean>;
 };
 
-export type SupplyBackfillStats = {
+export type DailyBackfillStats = {
+  days: number;
   points: number;
-  /** Stored block checked against the chain (two header reads each). */
+  /** Distinct stored blocks checked against the chain (two header reads each). */
   checked: number;
-  /** Stored block was not the day's last block: binary search, as before. */
+  /** Stale days with no stored block on the day's last block: binary search, as before. */
   searched: number;
-  /** Supply and assets read again, at the found, stored or head block. */
+  /** Closed days rewritten at their last block. */
+  recaptured: number;
+  /** Supply re-read without a recapture: the open day at the head, or a null totalAssets. */
   read: number;
-  updated: number;
 };
-
-export type SupplyPointStep =
-  | { kind: 'skip' }
-  | { kind: 'read'; block: number }
-  | { kind: 'check'; block: number };
 
 /**
  * True when `block` is what getBlockAtOrBeforeTimestamp(startBlock, dayEnd) returns: the last
@@ -764,179 +777,293 @@ export function isLastBlockAtOrBefore(params: {
   return block >= startBlock && blockTimestamp <= dayEnd && nextBlockTimestamp > dayEnd;
 }
 
-/**
- * What the supply backfill does with one stored point, before any RPC call.
- *
- * totalSupply and totalAssets at a fixed past block never change, so a point whose block is
- * the last block of its (finished) day is final. A point can still be stale when it was last
- * written while its day was open (the head refresh writes the head block) and nothing rewrote
- * it after midnight, or when a read failed and left totalAssets null.
- */
-export function planSupplyPoint(params: {
-  dayEnd: number;
-  storedBlock: number;
-  head: ChainHead;
-  knownFinal: boolean;
-  fieldsMissing: boolean;
-}): SupplyPointStep {
-  const { dayEnd, storedBlock, head, knownFinal, fieldsMissing } = params;
-  // Day not over: every block up to the head is at or before dayEnd, so the search returns the head.
-  if (dayEnd >= head.timestamp) {
-    return { kind: 'read', block: head.height };
+/** Groups stored points by day end, in ascending order. */
+export function groupDailyChartPoints(params: {
+  supply: Iterable<NaraSupplyChartPoint>;
+  apy: Iterable<NaraApyChartPoint>;
+  tvl: Iterable<NaraTvlChartPoint>;
+}): DailyChartDay[] {
+  const days = new Map<number, DailyChartDay>();
+  const dayFor = (timestamp: bigint): DailyChartDay => {
+    const dayEnd = Number(timestamp);
+    let day = days.get(dayEnd);
+    if (!day) {
+      day = { dayEnd, supply: null, apy: null, tvl: [] };
+      days.set(dayEnd, day);
+    }
+    return day;
+  };
+  for (const point of params.supply) {
+    dayFor(point.timestamp).supply = point;
   }
-  if (knownFinal) {
-    return fieldsMissing ? { kind: 'read', block: storedBlock } : { kind: 'skip' };
+  for (const point of params.apy) {
+    dayFor(point.timestamp).apy = point;
   }
-  return { kind: 'check', block: storedBlock };
+  for (const point of params.tvl) {
+    dayFor(point.timestamp).tvl.push(point);
+  }
+  return [...days.values()].sort((left, right) => left.dayEnd - right.dayEnd);
+}
+
+function storedBlocks(day: DailyChartDay): number[] {
+  const blocks = new Set<number>();
+  if (day.supply) {
+    blocks.add(Number(day.supply.block));
+  }
+  if (day.apy) {
+    blocks.add(Number(day.apy.block));
+  }
+  for (const point of day.tvl) {
+    blocks.add(Number(point.block));
+  }
+  return [...blocks];
 }
 
 /**
- * Brings stored daily supply points up to what a full recompute would write, touching only
- * points that can differ from it. Mutates and returns the points it rewrote, in input order;
- * adds the ids of closed-day points it proved final to `finalIds`.
+ * Brings every closed day's supply, APY and TVL points to the day's last block, touching only
+ * days that can differ from it.
+ *
+ * Values at a fixed past block never change, so a day whose stored blocks are all its last
+ * block is final. A day goes stale when its points were last written while it was open (the
+ * head refresh writes the head block) and no capture ran after midnight: the missing-day
+ * capture skips a day that has points, so this happens after a restart past midnight. A stale
+ * day is recaptured as the daily snapshot does it, at a stored block already proven to be the
+ * last one, else at the searched one. The open day's supply is re-read at the head, and a
+ * final supply point with a null totalAssets is re-read at its block.
  */
-export async function recomputeSupplyChartPoints(params: {
-  points: NaraSupplyChartPoint[];
+export async function finalizeDailyChartPoints(params: {
+  days: DailyChartDay[];
   head: ChainHead;
   startBlock: number;
   hasYieldMetrics: boolean;
-  finalIds: Set<string>;
-  chain: SupplyBackfillChain;
+  finalDays: Set<number>;
+  chain: DailyBackfillChain;
   concurrency: number;
-}): Promise<{ updated: NaraSupplyChartPoint[]; stats: SupplyBackfillStats }> {
-  const { points, head, startBlock, hasYieldMetrics, finalIds, chain, concurrency } = params;
-  const stats: SupplyBackfillStats = {
-    points: points.length,
+}): Promise<{ supplyUpdated: NaraSupplyChartPoint[]; recapturedDays: number[]; stats: DailyBackfillStats }> {
+  const { days, head, startBlock, hasYieldMetrics, finalDays, chain, concurrency } = params;
+  const stats: DailyBackfillStats = {
+    days: days.length,
+    points: days.reduce((total, day) => total + (day.supply ? 1 : 0) + (day.apy ? 1 : 0) + day.tvl.length, 0),
     checked: 0,
     searched: 0,
+    recaptured: 0,
     read: 0,
-    updated: 0,
   };
+  const supplyUpdated: NaraSupplyChartPoint[] = [];
+  const recapturedDays: number[] = [];
 
-  const resolveBlock = async (point: NaraSupplyChartPoint, step: SupplyPointStep, fieldsMissing: boolean): Promise<number | null> => {
-    if (step.kind === 'skip') {
-      return null;
-    }
-    if (step.kind === 'read') {
-      return step.block;
-    }
-
-    const dayEnd = Number(point.timestamp);
-    if (step.block >= startBlock && step.block < head.height) {
-      stats.checked++;
-      const [blockTimestamp, nextBlockTimestamp] = await Promise.all([
-        chain.getBlockTimestamp(step.block),
-        chain.getBlockTimestamp(step.block + 1),
-      ]);
-      if (isLastBlockAtOrBefore({ dayEnd, block: step.block, blockTimestamp, nextBlockTimestamp, startBlock })) {
-        finalIds.add(point.id);
-        return fieldsMissing ? step.block : null;
-      }
-    }
-
-    stats.searched++;
-    return chain.findBlockAtOrBefore(dayEnd);
-  };
-
-  const results = await mapWithConcurrency(points, concurrency, async (point) => {
-    const dayEnd = Number(point.timestamp);
-    const fieldsMissing = hasYieldMetrics && point.naraUsdPlusTotalAssets == null;
-    const step = planSupplyPoint({
-      dayEnd,
-      storedBlock: Number(point.block),
-      head,
-      knownFinal: finalIds.has(point.id),
-      fieldsMissing,
-    });
-
-    const block = await resolveBlock(point, step, fieldsMissing);
-    if (block == null) {
-      return null;
-    }
-
+  const rereadSupply = async (point: NaraSupplyChartPoint, block: number): Promise<void> => {
     stats.read++;
     const naraUsdSupply = await chain.readSupply(block);
     if (!naraUsdSupply) {
-      return null;
+      return;
     }
     const naraUsdPlusAssets = await chain.readAssets(block);
-
     point.block = BigInt(block);
     point.naraUsdSupply = naraUsdSupply.rawSupply;
     point.naraUsdSupplyFormatted = naraUsdSupply.formattedSupply;
     point.naraUsdPlusTotalAssets = naraUsdPlusAssets?.rawAssets ?? null;
     point.naraUsdPlusTotalAssetsFormatted = naraUsdPlusAssets?.formattedAssets ?? null;
-    if (dayEnd < head.timestamp) {
-      finalIds.add(point.id);
+    supplyUpdated.push(point);
+  };
+
+  const isFinal = async (dayEnd: number, block: number): Promise<boolean> => {
+    if (block < startBlock || block >= head.height) {
+      return false;
     }
-    return point;
+    stats.checked++;
+    const [blockTimestamp, nextBlockTimestamp] = await Promise.all([
+      chain.getBlockTimestamp(block),
+      chain.getBlockTimestamp(block + 1),
+    ]);
+    return isLastBlockAtOrBefore({ dayEnd, block, blockTimestamp, nextBlockTimestamp, startBlock });
+  };
+
+  await mapWithConcurrency(days, concurrency, async (day) => {
+    const { dayEnd, supply } = day;
+
+    // Day not over: every block up to the head is at or before dayEnd, so the search returns the head.
+    // Its APY and TVL points belong to the head refresh.
+    if (dayEnd >= head.timestamp) {
+      if (supply) {
+        await rereadSupply(supply, head.height);
+      }
+      return;
+    }
+
+    const fieldsMissing = hasYieldMetrics && supply != null && supply.naraUsdPlusTotalAssets == null;
+    if (finalDays.has(dayEnd)) {
+      if (supply && fieldsMissing) {
+        await rereadSupply(supply, Number(supply.block));
+      }
+      return;
+    }
+
+    const blocks = storedBlocks(day);
+    const finalFlags = await Promise.all(blocks.map((block) => isFinal(dayEnd, block)));
+    const finalBlock = blocks.find((_, index) => finalFlags[index]);
+    if (finalFlags.every(Boolean) && finalBlock != null) {
+      finalDays.add(dayEnd);
+      if (supply && fieldsMissing) {
+        await rereadSupply(supply, finalBlock);
+      }
+      return;
+    }
+
+    let block = finalBlock;
+    if (block == null) {
+      stats.searched++;
+      block = await chain.findBlockAtOrBefore(dayEnd);
+    }
+    stats.recaptured++;
+    recapturedDays.push(dayEnd);
+    if (await chain.recaptureDay(day, block)) {
+      finalDays.add(dayEnd);
+    }
   });
 
-  const updated = results.filter((point): point is NaraSupplyChartPoint => point != null);
-  stats.updated = updated.length;
-  return { updated, stats };
+  recapturedDays.sort((left, right) => left - right);
+  return { supplyUpdated, recapturedDays, stats };
 }
 
-async function backfillNaraSupplyChartPoints(params: {
+function mergeById<T extends { id: string; network: Network }>(
+  stored: T[],
+  pending: Map<string, T>,
+  network: Network
+): T[] {
+  const byId = new Map<string, T>();
+  for (const point of stored) {
+    byId.set(point.id, point);
+  }
+  for (const point of pending.values()) {
+    if (point.network === network) {
+      byId.set(point.id, point);
+    }
+  }
+  return [...byId.values()];
+}
+
+async function backfillNaraDailyChartPoints(params: {
   ctx: ProcessorContext;
   config: Config;
+  portVaults: Map<string, PortVault>;
   naraSupplyChartPoints: Map<string, NaraSupplyChartPoint>;
-}): Promise<Map<string, NaraSupplyChartPoint>> {
+  naraTvlChartPoints: Map<string, NaraTvlChartPoint>;
+  naraApyChartPoints: Map<string, NaraApyChartPoint>;
+}): Promise<{
+  naraSupplyChartPoints: Map<string, NaraSupplyChartPoint>;
+  naraTvlChartPoints: Map<string, NaraTvlChartPoint>;
+  naraApyChartPoints: Map<string, NaraApyChartPoint>;
+}> {
   const {
     ctx,
     config,
+    portVaults,
     naraSupplyChartPoints,
+    naraTvlChartPoints,
+    naraApyChartPoints,
   } = params;
+  const result = { naraSupplyChartPoints, naraTvlChartPoints, naraApyChartPoints };
 
   const headHeader = ctx.blocks[ctx.blocks.length - 1].header;
-  const blockTimestamp = headHeader.timestamp;
-  if (!shouldBackfillNaraSupplyChartPoints(ctx, blockTimestamp)) {
-    return naraSupplyChartPoints;
+  if (!shouldBackfillNaraDailyChartPoints(ctx, headHeader.timestamp)) {
+    return result;
   }
 
   const startedAt = Date.now();
-  const existingPoints = await ctx.store.find(NaraSupplyChartPoint, {
-    where: { network: ctx.syncedNetwork },
-    order: { timestamp: 'ASC' },
+  const network = ctx.syncedNetwork;
+  const [storedSupply, storedApy, storedTvl] = await Promise.all([
+    ctx.store.find(NaraSupplyChartPoint, { where: { network } }),
+    ctx.store.find(NaraApyChartPoint, { where: { network } }),
+    ctx.store.find(NaraTvlChartPoint, { where: { network } }),
+  ]);
+  // Points captured earlier in this batch are not stored yet; they replace their stored rows.
+  const days = groupDailyChartPoints({
+    supply: mergeById(storedSupply, naraSupplyChartPoints, network),
+    apy: mergeById(storedApy, naraApyChartPoints, network),
+    tvl: mergeById(storedTvl, naraTvlChartPoints, network),
   });
 
-  let finalIds = FINAL_SUPPLY_POINT_IDS.get(ctx.syncedNetwork);
-  if (!finalIds) {
-    finalIds = new Set<string>();
-    FINAL_SUPPLY_POINT_IDS.set(ctx.syncedNetwork, finalIds);
+  let finalDays = FINAL_DAY_ENDS.get(network);
+  if (!finalDays) {
+    finalDays = new Set<number>();
+    FINAL_DAY_ENDS.set(network, finalDays);
   }
 
-  const { updated, stats } = await recomputeSupplyChartPoints({
-    points: existingPoints,
+  const blockTimestamps = new Map<number, number>();
+  const timestampOf = async (height: number): Promise<number> => {
+    const known = blockTimestamps.get(height);
+    if (known != null) {
+      return known;
+    }
+    const timestamp = await getBlockTimestamp(ctx, height);
+    blockTimestamps.set(height, timestamp);
+    return timestamp;
+  };
+
+  const { supplyUpdated, recapturedDays, stats } = await finalizeDailyChartPoints({
+    days,
     head: { height: headHeader.height, timestamp: headHeader.timestamp },
     startBlock: config.startBlock,
-    hasYieldMetrics: naraService.hasNaraYieldMetrics(ctx.syncedNetwork),
-    finalIds,
-    concurrency: SUPPLY_BACKFILL_CONCURRENCY,
+    hasYieldMetrics: naraService.hasNaraYieldMetrics(network),
+    finalDays,
+    concurrency: DAILY_BACKFILL_CONCURRENCY,
     chain: {
-      getBlockTimestamp: (height) => getBlockTimestamp(ctx, height),
-      findBlockAtOrBefore: async (timestamp) =>
-        (await getBlockAtOrBeforeTimestamp(ctx, config.startBlock, timestamp)).height,
+      getBlockTimestamp: timestampOf,
+      findBlockAtOrBefore: async (timestamp) => {
+        const found = await getBlockAtOrBeforeTimestamp(ctx, config.startBlock, timestamp);
+        blockTimestamps.set(found.height, found.timestamp);
+        return found.height;
+      },
       readSupply: (height) => naraService.getNaraUsdTotalSupplyAtBlock(ctx, height),
       readAssets: (height) => naraService.getNaraUsdPlusTotalAssetsAtBlock(ctx, height),
+      recaptureDay: async (day, block) => {
+        await captureDailySnapshotsForBlock({
+          ctx,
+          config,
+          blockHeight: block,
+          blockTimestamp: await timestampOf(block),
+          dayEndBlock: block,
+          // TVL points are rewritten where the day has them; none are created here.
+          portVaults: day.tvl.length > 0 ? portVaults : new Map<string, PortVault>(),
+          naraSupplyChartPoints,
+          naraTvlChartPoints,
+          naraApyChartPoints,
+        });
+        const written = [
+          ...(day.supply ? [naraSupplyChartPoints.get(day.supply.id)] : []),
+          ...(day.apy ? [naraApyChartPoints.get(day.apy.id)] : []),
+          ...day.tvl.map((point) => naraTvlChartPoints.get(point.id)),
+        ];
+        return written.every((point) => point != null && Number(point.block) === block);
+      },
     },
   });
 
-  for (const point of updated) {
+  for (const point of supplyUpdated) {
     naraSupplyChartPoints.set(point.id, point);
   }
+  if (recapturedDays.length > 0 && naraService.hasNaraYieldMetrics(network)) {
+    // A day's new APR moves the 7/14/30-day averages of the 29 days after it.
+    await recalculateRollingVestingAprAveragesFromTimestamp({
+      ctx,
+      startTimestamp: recapturedDays[0],
+      endTimestamp: recapturedDays[recapturedDays.length - 1] + ((30 - 1) * DAY_MS),
+      naraApyChartPoints,
+    });
+  }
 
-  LAST_SUPPLY_BACKFILL_AT.set(ctx.syncedNetwork, blockTimestamp);
+  LAST_DAILY_BACKFILL_AT.set(network, headHeader.timestamp);
   ctx.log.info(
-    `[NARA] supply chart backfill network=${ctx.syncedNetwork} points=${stats.points} ` +
-    `checked=${stats.checked} searched=${stats.searched} read=${stats.read} ` +
-    `updated=${stats.updated} took=${Date.now() - startedAt}ms`
+    `[NARA] daily chart backfill network=${network} days=${stats.days} points=${stats.points} ` +
+    `checked=${stats.checked} searched=${stats.searched} recaptured=${stats.recaptured} ` +
+    `read=${stats.read} took=${Date.now() - startedAt}ms`
   );
-  return naraSupplyChartPoints;
+  return result;
 }
 
 function shouldBackfillNaraApyChartPoints(ctx: ProcessorContext): boolean {
-  // Kill switch: NARA_SKIP_CHART_BACKFILL=true skips the supply and APY chart backfills.
+  // Kill switch: NARA_SKIP_CHART_BACKFILL=true skips the daily and legacy APY chart backfills.
   if (process.env.NARA_SKIP_CHART_BACKFILL === 'true') {
     return false;
   }
@@ -998,7 +1125,7 @@ async function backfillNaraApyChartPoints(params: {
 
 export const transparencyService = {
   backfillMissingDailySnapshots,
-  backfillNaraSupplyChartPoints,
+  backfillNaraDailyChartPoints,
   backfillNaraApyChartPoints,
   captureDailySnapshotsForBlock,
   refreshLatestNaraSnapshotsIfDue,
