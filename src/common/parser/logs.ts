@@ -556,11 +556,18 @@ export async function parseContext(
 
   ({ portVaults } = await portService.updateAllVaultTvl(ctx, portVaults, config))
 
-  naraSupplyChartPoints = await transparencyService.backfillNaraSupplyChartPoints({
+  ; ({
+    naraSupplyChartPoints,
+    naraTvlChartPoints,
+    naraApyChartPoints,
+  } = await transparencyService.backfillNaraDailyChartPoints({
     ctx,
     config,
+    portVaults,
     naraSupplyChartPoints,
-  });
+    naraTvlChartPoints,
+    naraApyChartPoints,
+  }))
 
   naraApyChartPoints = await transparencyService.backfillNaraApyChartPoints({
     ctx,
