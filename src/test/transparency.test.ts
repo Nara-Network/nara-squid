@@ -1,4 +1,4 @@
-import { expect } from 'chai';
+import assert from 'node:assert/strict';
 import { findFirstMissingDailySnapshotTimestamp } from '../services/transparency';
 
 describe('findFirstMissingDailySnapshotTimestamp', () => {
@@ -22,7 +22,7 @@ describe('findFirstMissingDailySnapshotTimestamp', () => {
       ],
     });
 
-    expect(nextMissingTimestamp).to.equal(jul8);
+    assert.equal(nextMissingTimestamp, jul8);
   });
 
   it('returns the next day after the completed range when there are no gaps', () => {
@@ -42,6 +42,6 @@ describe('findFirstMissingDailySnapshotTimestamp', () => {
       ],
     });
 
-    expect(nextMissingTimestamp).to.equal(jul8 + DAY_MS);
+    assert.equal(nextMissingTimestamp, jul8 + DAY_MS);
   });
 });
