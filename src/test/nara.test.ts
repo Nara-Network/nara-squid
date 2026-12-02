@@ -1,4 +1,4 @@
-import { expect } from 'chai';
+import assert from 'node:assert/strict';
 import { naraService } from '../services/nara';
 
 describe('naraService.calculateVestingDistributionApr', () => {
@@ -14,7 +14,7 @@ describe('naraService.calculateVestingDistributionApr', () => {
       blockTimestamp: 1000 * 1000,
     });
 
-    expect(apr).to.equal(10505n);
+    assert.equal(apr, 10505n);
   });
 
   it('returns zero when the snapshot has no active vesting amount', () => {
@@ -27,6 +27,6 @@ describe('naraService.calculateVestingDistributionApr', () => {
       blockTimestamp: 1000 * 1000,
     });
 
-    expect(apr).to.equal(0n);
+    assert.equal(apr, 0n);
   });
 });
