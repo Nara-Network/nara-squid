@@ -1,5 +1,6 @@
 import { createLogger } from '@subsquid/logger';
-import type { PortalClient, PortalClientOptions } from '@subsquid/portal-client';
+import { PortalClient, type PortalClientOptions } from '@subsquid/portal-client';
+import { FailoverPortalClient } from './failoverPortalClient';
 import { PORTAL_HTTP_RETRY, createRpcClient } from './rpc';
 import { RpcPortalClient } from './rpcPortalClient';
 import { Configurator, getRpcUrl } from './types';
@@ -10,7 +11,7 @@ const DEFAULT_PORTAL_MAX_BYTES = 50 * 1024 * 1024;
 const DEFAULT_PORTAL_MAX_IDLE_TIME_MS = 2_000;
 const DEFAULT_PORTAL_MAX_WAIT_TIME_MS = 10_000;
 
-export type DataSourceKind = 'portal' | 'rpc';
+export type DataSourceKind = 'auto' | 'portal' | 'rpc';
 
 type Env = Record<string, string | undefined>;
 
@@ -26,15 +27,18 @@ export function getPositiveIntegerEnv(
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-/** SQD_DATA_SOURCE_<NETWORK>, else SQD_DATA_SOURCE, else portal. Empty counts as unset. */
+/**
+ * SQD_DATA_SOURCE_<NETWORK>, else SQD_DATA_SOURCE, else auto. Empty counts as unset.
+ * auto: the Portal, moving to the RPC node and back by itself. portal, rpc: that source only.
+ */
 export function getDataSourceKind(network: string, env: Env = process.env): DataSourceKind {
   const value = (
     env[`SQD_DATA_SOURCE_${network}`]?.trim() ||
     env.SQD_DATA_SOURCE?.trim() ||
-    'portal'
+    'auto'
   ).toLowerCase();
-  if (value === 'portal' || value === 'rpc') return value;
-  throw new Error(`SQD_DATA_SOURCE must be "portal" or "rpc", got "${value}"`);
+  if (value === 'auto' || value === 'portal' || value === 'rpc') return value;
+  throw new Error(`SQD_DATA_SOURCE must be "auto", "portal" or "rpc", got "${value}"`);
 }
 
 /** SQD_PORTAL_URL_<NETWORK>, else the configured dataset URL. */
@@ -53,24 +57,23 @@ function describeUrl(url: string): string {
   }
 }
 
-/** What DataSourceBuilder.setPortal gets: Portal options, or a client that reads JSON-RPC. */
-export function createPortalSource(configurator: Configurator): PortalClientOptions | PortalClient {
-  const kind = getDataSourceKind(configurator.network);
-  if (kind === 'rpc') {
-    const endpoint = getRpcUrl(configurator.network);
-    const url = typeof endpoint === 'string' ? endpoint : endpoint.url;
-    log.warn(
-      `${configurator.network}: reading blocks from JSON-RPC at ${describeUrl(url)}, not the SQD Portal`
-    );
-    return new RpcPortalClient({
-      rpc: createRpcClient(endpoint),
-      logRange: getPositiveIntegerEnv('SQD_RPC_LOGS_RANGE', 1_000),
-      headerBatch: getPositiveIntegerEnv('SQD_RPC_HEADER_BATCH', 100),
-      pollInterval: getPositiveIntegerEnv('SQD_RPC_POLL_INTERVAL_MS', 3_000),
-      finalityConfirmation: getPositiveIntegerEnv('SQD_RPC_FINALITY_CONFIRMATION', 75),
-    });
-  }
+function createRpcSource(configurator: Configurator): RpcPortalClient {
+  const endpoint = getRpcUrl(configurator.network);
+  return new RpcPortalClient({
+    rpc: createRpcClient(endpoint),
+    logRange: getPositiveIntegerEnv('SQD_RPC_LOGS_RANGE', 1_000),
+    headerBatch: getPositiveIntegerEnv('SQD_RPC_HEADER_BATCH', 100),
+    pollInterval: getPositiveIntegerEnv('SQD_RPC_POLL_INTERVAL_MS', 3_000),
+    finalityConfirmation: getPositiveIntegerEnv('SQD_RPC_FINALITY_CONFIRMATION', 75),
+  });
+}
 
+function rpcHost(configurator: Configurator): string {
+  const endpoint = getRpcUrl(configurator.network);
+  return describeUrl(typeof endpoint === 'string' ? endpoint : endpoint.url);
+}
+
+function getPortalOptions(configurator: Configurator): PortalClientOptions {
   const url = getPortalUrl(configurator);
   if (url !== configurator.portalUrl) {
     log.warn(`${configurator.network}: Portal URL overridden to ${describeUrl(url)}`);
@@ -88,4 +91,30 @@ export function createPortalSource(configurator: Configurator): PortalClientOpti
     ),
     http: PORTAL_HTTP_RETRY,
   };
+}
+
+/** What DataSourceBuilder.setPortal gets: Portal options, or a client that reads JSON-RPC. */
+export function createPortalSource(configurator: Configurator): PortalClientOptions | PortalClient {
+  const kind = getDataSourceKind(configurator.network);
+  if (kind === 'rpc') {
+    log.warn(
+      `${configurator.network}: reading blocks from JSON-RPC at ${rpcHost(configurator)}, not the SQD Portal`
+    );
+    return createRpcSource(configurator);
+  }
+  if (kind === 'portal') return getPortalOptions(configurator);
+
+  log.info(
+    `${configurator.network}: reading blocks from the SQD Portal; JSON-RPC at ` +
+      `${rpcHost(configurator)} takes over while the Portal is down`
+  );
+  return new FailoverPortalClient({
+    name: configurator.network,
+    portal: new PortalClient(getPortalOptions(configurator)),
+    rpc: createRpcSource(configurator),
+    headStallMs: getPositiveIntegerEnv('SQD_FAILOVER_HEAD_STALL_MS', 20_000),
+    syncStallMs: getPositiveIntegerEnv('SQD_FAILOVER_SYNC_STALL_MS', 60_000),
+    retryMs: getPositiveIntegerEnv('SQD_FAILOVER_RETRY_MS', 60_000),
+    maxRetryMs: getPositiveIntegerEnv('SQD_FAILOVER_MAX_RETRY_MS', 15 * 60_000),
+  });
 }
